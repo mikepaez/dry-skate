@@ -1,0 +1,16 @@
+{
+  "name": "Dry Skate — window planner",
+  "short_name": "Dry Skate",
+  "description": "Dry inline speed skating windows for REKO Eppegem and other outdoor tracks.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f4f6f5",
+  "theme_color": "#0f766e",
+  "lang": "en",
+  "icons": [
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}

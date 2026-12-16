@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Dry Skate — window planner</title>
+  <meta name="description" content="Find dry inline speed skating windows for REKO Eppegem and other outdoor tracks, using Open-Meteo forecasts and a surface-wetness model.">
+  <meta name="theme-color" content="#0f766e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Dry Skate">
+  <script>
+    // The web manifest is only useful (and only loadable without a CORS error) over http(s),
+    // e.g. GitHub Pages. Under file:// Chrome blocks it, so add it conditionally.
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      var m = document.createElement('link');
+      m.rel = 'manifest';
+      m.href = 'manifest.webmanifest';
+      document.head.appendChild(m);
+    }
+  </script>
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon.svg">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="brand">
+        <img src="icons/icon.svg" alt="" width="28" height="28">
+        <span class="brand-name">Dry Skate</span>
+      </div>
+      <label class="spot-select">
+        <span class="sr-only">Training spot</span>
+        <select id="spotSelect"></select>
+      </label>
+      <button id="refreshBtn" class="icon-btn" type="button" title="Refresh forecast" aria-label="Refresh forecast">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 4a8 8 0 0 1 7.75 6h-2.1A6 6 0 1 0 18 14h2.05A8 8 0 1 1 12 4Zm5 0h4v4h-1.5V6.6L17 9.1 15.9 8l2.5-2.5H17Z"/></svg>
+      </button>
+      <button id="settingsBtn" class="icon-btn" type="button" title="Spots &amp; settings" aria-label="Spots and settings">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M4 6h16v2H4zm0 5h16v2H4zm0 5h16v2H4z"/></svg>
+      </button>
+    </div>
+    <div class="now-row" aria-live="polite">
+      <span id="nowPill" class="pill pill-muted">Loading…</span>
+      <span id="nowText" class="now-text"></span>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" role="status" hidden></div>
+
+  <!-- Quick filters (kept at the top so changes are visible instantly) -->
+  <section id="filters" class="filters" aria-label="Quick filters">
+    <div class="filter-group" role="group" aria-label="Availability">
+      <span class="filter-label">When</span>
+      <div class="seg" id="availSeg">
+        <button type="button" data-avail="afterwork">After work + Weekends</button>
+        <button type="button" data-avail="all">All day</button>
+        <button type="button" data-avail="custom">Custom</button>
+      </div>
+    </div>
+    <div class="filter-group" role="group" aria-label="Session length">
+      <span class="filter-label">Session</span>
+      <div class="seg" id="durationSeg">
+        <button type="button" data-duration="1">1h</button>
+        <button type="button" data-duration="1.5">1.5h</button>
+        <button type="button" data-duration="2">2h</button>
+        <button type="button" data-duration="3">3h</button>
+      </div>
+    </div>
+    <div class="filter-group" role="group" aria-label="Surface">
+      <span class="filter-label">Surface</span>
+      <div class="seg" id="surfaceSeg">
+        <button type="button" data-surface="track">REKO Track</button>
+        <button type="button" data-surface="road">Road</button>
+      </div>
+    </div>
+    <button type="button" id="addSpotBtn" class="btn btn-ghost">+ Add spot</button>
+    <div id="customHours" class="custom-hours" hidden>
+      <label>Mon–Fri <select data-custom="weekday-0"></select> – <select data-custom="weekday-1"></select></label>
+      <label>Sat–Sun <select data-custom="weekend-0"></select> – <select data-custom="weekend-1"></select></label>
+    </div>
+  </section>
+
+  <main>
+    <section class="section" aria-labelledby="windowsTitle">
+      <div class="section-head">
+        <h2 id="windowsTitle">Top dry windows · next 7 days</h2>
+        <span id="windowsMeta" class="muted small"></span>
+      </div>
+      <div id="windows" class="windows"><p class="muted">Loading forecast…</p></div>
+    </section>
+
+    <section class="section" aria-labelledby="timelineTitle">
+      <div class="section-head">
+        <h2 id="timelineTitle">7-day hourly timeline</h2>
+        <span class="legend small">
+          <span class="dot go"></span>Go <span class="dot caution"></span>Caution <span class="dot skip"></span>Skip
+        </span>
+      </div>
+      <p class="muted small hint">Tap any hour for details. Outlined hours belong to a top window.</p>
+      <div id="timeline" class="timeline"></div>
+    </section>
+  </main>
+
+  <footer class="footer small muted">
+    <p>Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a> (CC BY 4.0).
+      Surface wetness is a model estimate — always eyeball the track before you skate.</p>
+    <p id="dataStamp"></p>
+  </footer>
+
+  <!-- Hour detail sheet -->
+  <div id="hourSheet" class="sheet" role="dialog" aria-modal="false" aria-labelledby="hourTitle" hidden>
+    <div class="sheet-card">
+      <div class="sheet-head">
+        <h3 id="hourTitle"></h3>
+        <button type="button" class="icon-btn" id="hourClose" aria-label="Close details">✕</button>
+      </div>
+      <div id="hourBody"></div>
+    </div>
+  </div>
+
+  <!-- Spots & settings -->
+  <dialog id="settingsDialog" class="dialog" aria-labelledby="settingsTitle">
+    <div class="dialog-head">
+      <h3 id="settingsTitle">Spots &amp; settings</h3>
+      <button type="button" class="icon-btn" data-close aria-label="Close">✕</button>
+    </div>
+    <h4>Saved spots</h4>
+    <ul id="spotList" class="spot-list"></ul>
+    <button type="button" class="btn" id="settingsAddSpot">+ Add spot</button>
+    <h4>About the model</h4>
+    <p class="small muted">The planner simulates a water film on the surface hour by hour, starting 24 h in the past:
+      rain adds water (max 1.5 mm), clear humid nights add dew (dew margin ≤ 1.2 °C or RH ≥ 93 %, no sun),
+      and evaporation removes it based on vapour-pressure deficit, wind and sunshine. A smooth coated track
+      must be practically bone-dry; road mode tolerates a thin film. ≤ 2 °C with any moisture is always “skip”
+      (black ice).</p>
+    <button type="button" class="btn btn-ghost small" id="clearCacheBtn">Clear cached forecasts</button>
+  </dialog>
+
+  <!-- Add spot search -->
+  <dialog id="addSpotDialog" class="dialog" aria-labelledby="addSpotTitle">
+    <div class="dialog-head">
+      <h3 id="addSpotTitle">Add a spot</h3>
+      <button type="button" class="icon-btn" data-close aria-label="Close">✕</button>
+    </div>
+    <form id="searchForm" class="search-form" autocomplete="off">
+      <input id="searchInput" type="search" placeholder="Town or place, e.g. Lommel, Heerde, Gent" aria-label="Search place" required minlength="2">
+      <button type="submit" class="btn">Search</button>
+    </form>
+    <p id="searchStatus" class="small muted"></p>
+    <ul id="searchResults" class="search-results"></ul>
+    <p class="small muted">Results come from the free Open-Meteo geocoder and are saved on this device only.</p>
+  </dialog>
+
+  <script src="js/model.js"></script>
+  <script src="js/api.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

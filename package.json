@@ -1,0 +1,15 @@
+{
+  "name": "dry-skate",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dry Skating Window Planner for REKO Roller Club Zemst (Eppegem) and other outdoor tracks. No build step, no dependencies.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test",
+    "test:unit": "SKIP_LIVE=1 node --test",
+    "check:browser": "node tests/browser-check.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
