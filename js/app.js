@@ -19,12 +19,14 @@
     builtin: true
   };
 
-  var KEYS = { spots: 'dryskate:spots', active: 'dryskate:activeSpot', prefs: 'dryskate:prefs' };
+  var KEYS = { spots: 'dryskate:spots', active: 'dryskate:activeSpot', prefs: 'dryskate:prefs', anchors: 'dryskate:anchors' };
+  var ANCHOR_MAX_AGE_MS = 6 * 60 * 60 * 1000;
   var DEFAULT_PREFS = {
     availability: 'afterwork',
     custom: { weekday: [17, 21], weekend: [8, 20] },
     durationH: 2,
-    surface: 'track'
+    surface: 'track',
+    sortBy: 'soonest'
   };
   var TIMELINE_FROM = 7;
   var TIMELINE_TO = 22; // inclusive
@@ -33,6 +35,7 @@
     spots: [],
     activeId: DEFAULT_SPOT.id,
     prefs: null,
+    anchors: {},      // { [spotId]: { time, state: 'dry'|'wet', setAt } }
     result: null,     // { data, fetchedAt, fromCache, stale, error }
     analysis: null,
     windows: [],
@@ -62,7 +65,36 @@
     prefs.durationH = Number(prefs.durationH);
     if (!M.SURFACES[prefs.surface]) prefs.surface = 'track';
     if (['afterwork', 'all', 'custom'].indexOf(prefs.availability) < 0) prefs.availability = 'afterwork';
+    if (prefs.sortBy !== 'score' && prefs.sortBy !== 'soonest') prefs.sortBy = 'soonest';
     return prefs;
+  }
+
+  function loadAnchors() {
+    var raw = load(KEYS.anchors, {});
+    return raw && typeof raw === 'object' ? raw : {};
+  }
+  function saveAnchors() { save(KEYS.anchors, state.anchors); }
+  function activeAnchor(nowLocal) {
+    var a = state.anchors[state.activeId];
+    if (!a || !a.time || (a.state !== 'dry' && a.state !== 'wet')) return null;
+    if (a.setAt && Date.now() - a.setAt > ANCHOR_MAX_AGE_MS) {
+      delete state.anchors[state.activeId];
+      saveAnchors();
+      return null;
+    }
+    if (nowLocal && a.time > nowLocal) return null;
+    return { time: a.time, state: a.state };
+  }
+  function setAnchor(kind) {
+    var spot = activeSpot();
+    var tz = spot.timezone || 'Europe/Brussels';
+    if (!kind) {
+      delete state.anchors[state.activeId];
+    } else {
+      state.anchors[state.activeId] = { time: nowIn(tz), state: kind, setAt: Date.now() };
+    }
+    saveAnchors();
+    recompute();
   }
 
   function loadSpots() {
@@ -158,6 +190,7 @@
       $('windows').innerHTML = '<p class="muted">No forecast available yet.</p>';
       $('timeline').innerHTML = '';
       setNowPill('pill-muted', 'No data', '');
+      $('anchorBtn').hidden = true;
     }).then(function () {
       state.loading = false;
       $('refreshBtn').classList.remove('spinning');
@@ -168,13 +201,20 @@
     if (!state.result) return;
     var spot = activeSpot();
     var tz = spot.timezone || 'Europe/Brussels';
+    var nowLocal = nowIn(tz);
+    var anchor = activeAnchor(nowLocal);
     try {
-      state.analysis = M.analyzeForecast(state.result.data, { surface: state.prefs.surface, nowLocal: nowIn(tz) });
+      state.analysis = M.analyzeForecast(state.result.data, {
+        surface: state.prefs.surface,
+        nowLocal: nowLocal,
+        anchor: anchor
+      });
       state.windows = M.findBestWindows(state.analysis, {
         durationH: state.prefs.durationH,
         availability: availabilityConfig(),
         limit: 6,
-        maxPerDay: 2
+        maxPerDay: 2,
+        sortBy: state.prefs.sortBy
       });
     } catch (e) {
       showBanner('Forecast data could not be analysed: ' + e.message, 'error');
@@ -201,7 +241,12 @@
 
   function renderNow() {
     var a = state.analysis;
-    if (!a || !a.now) { setNowPill('pill-muted', 'Now: n/a', 'Cached forecast is too old — refresh.'); return; }
+    var btn = $('anchorBtn');
+    if (!a || !a.now) {
+      setNowPill('pill-muted', 'Now: n/a', 'Cached forecast is too old — refresh.');
+      btn.hidden = true;
+      return;
+    }
     var h = a.now.hour;
     var cls = h.status === 'go' ? 'pill-go' : h.status === 'caution' ? 'pill-caution' : 'pill-skip';
     var label = 'Right now: ' + a.now.label;
@@ -215,12 +260,40 @@
       text = 'No dry hour in the 7-day forecast · ' + h.reason;
     }
     setNowPill(cls, label, text);
+    if (a.anchor) {
+      btn.textContent = '✓ Marked ' + a.anchor.state + ' ✕';
+      btn.className = 'anchor-btn active';
+      btn.setAttribute('data-anchor-action', 'clear');
+      btn.title = 'Clear manual surface check and use the forecast model';
+    } else if (a.now.label === 'Dry') {
+      btn.textContent = 'Wet now?';
+      btn.className = 'anchor-btn';
+      btn.setAttribute('data-anchor-action', 'wet');
+      btn.title = 'Override: mark the surface as wet right now';
+    } else {
+      btn.textContent = 'Dry now?';
+      btn.className = 'anchor-btn';
+      btn.setAttribute('data-anchor-action', 'dry');
+      btn.title = 'Override: mark the surface as dry right now';
+    }
+    btn.hidden = false;
+  }
+
+  function relativeDayPrefix(dateStr, todayStr) {
+    if (!todayStr) return '';
+    if (dateStr === todayStr) return 'Today · ';
+    var tomorrow = M.addMinutesLocal(todayStr + 'T00:00', 24 * 60).slice(0, 10);
+    if (dateStr === tomorrow) return 'Tomorrow · ';
+    return '';
   }
 
   function renderWindows() {
     var el = $('windows');
     var ws = state.windows;
     var p = state.prefs;
+    var isSoonest = p.sortBy === 'soonest';
+    var today = state.analysis && state.analysis.nowLocal ? state.analysis.nowLocal.slice(0, 10) : null;
+    $('windowsTitle').textContent = isSoonest ? 'Upcoming dry windows' : 'Best dry windows · next 7 days';
     $('windowsMeta').textContent = fmtDuration(p.durationH) + ' · ' + M.SURFACES[p.surface].label + ' · ' + availabilityText();
     if (!ws.length) {
       var nd = state.analysis && state.analysis.now && state.analysis.now.nextDry;
@@ -232,9 +305,13 @@
     }
     el.innerHTML = ws.map(function (w, i) {
       var s = w.stats;
+      var dayPrefix = relativeDayPrefix(w.date, today);
+      var heading = isSoonest
+        ? (i === 0 ? 'Next up · ' : '') + dayPrefix + w.dayLabel
+        : '#' + w.rank + ' · ' + dayPrefix + w.dayLabel;
       return '<article class="wcard status-' + w.status + '">' +
         '<div class="wcard-top">' +
-          '<div><div class="wrank">#' + w.rank + ' · ' + esc(w.dayLabel) + '</div>' +
+          '<div><div class="wrank">' + esc(heading) + '</div>' +
           '<div class="wtime">' + esc(w.startLabel) + '–' + esc(w.endLabel) + '</div>' +
           '<div class="wlight small">' + esc(lightLabel(w.light)) + '</div></div>' +
           '<div class="badge badge-' + w.status + '" aria-label="Score ' + w.score + ' out of 100, ' + STATUS_TEXT[w.status] + '">' +
@@ -310,10 +387,10 @@
     $('hourTitle').innerHTML = esc(M.formatDayLabel(h.date) + ' · ' + h.time.slice(11)) +
       ' <span class="badge-inline badge-' + h.status + '">' + h.score + ' ' + STATUS_TEXT[h.status] + '</span>';
     var rows = [
-      ['Surface film', h.wetnessMm.toFixed(2) + ' mm (' + h.surfaceState + ')'],
+      ['Surface film', h.wetnessMm.toFixed(2) + ' mm (' + h.surfaceState + ')' + (h.anchored ? ' · marked ' + h.anchored : '')],
       ['Rain this hour', fmt1(h.precip) + ' mm'],
       ['Rain chance', Math.round(h.precipProb) + '%'],
-      ['Temperature', fmt1(h.temp) + '°C'],
+      ['Air / ground temp', fmt1(h.temp) + '°C' + (h.surfaceTemp != null ? ' / ' + fmt1(h.surfaceTemp) + '°C' : '')],
       ['Humidity', Math.round(h.rh) + '%'],
       ['Dew point / margin', fmt1(h.dewPoint) + '°C / ' + fmt1(h.dewSpread) + '°C'],
       ['Wind', Math.round(h.wind) + ' km/h'],
@@ -330,7 +407,7 @@
         return '<div><dt>' + esc(r[0]) + '</dt><dd>' + esc(r[1]) + '</dd></div>';
       }).join('') + '</dl>' +
       '<p class="small muted">Thresholds for ' + esc(surface.label) + ': dry ≤ ' + surface.dryMaxMm +
-      ' mm, damp ≤ ' + surface.dampMaxMm + ' mm.</p>';
+      ' mm, damp ≤ ' + surface.dampMaxMm + ' mm, runoff cap ' + surface.maxFilmMm + ' mm.</p>';
     $('hourSheet').hidden = false;
     document.querySelectorAll('.hp-sel').forEach(function (b) { b.classList.remove('hp-sel'); });
     var btn = document.querySelector('.hp[data-hour="' + index + '"]');
@@ -348,6 +425,7 @@
     setActive('availSeg', 'avail', p.availability);
     setActive('durationSeg', 'duration', String(p.durationH));
     setActive('surfaceSeg', 'surface', p.surface);
+    setActive('sortSeg', 'sort', p.sortBy);
     $('customHours').hidden = p.availability !== 'custom';
     document.querySelectorAll('[data-custom]').forEach(function (sel) {
       var parts = sel.getAttribute('data-custom').split('-');
@@ -517,6 +595,15 @@
       var b = e.target.closest('button[data-surface]');
       if (b) setPrefs({ surface: b.getAttribute('data-surface') });
     });
+    $('sortSeg').addEventListener('click', function (e) {
+      var b = e.target.closest('button[data-sort]');
+      if (b) setPrefs({ sortBy: b.getAttribute('data-sort') });
+    });
+    $('anchorBtn').addEventListener('click', function () {
+      var action = $('anchorBtn').getAttribute('data-anchor-action');
+      if (action === 'clear') setAnchor(null);
+      else if (action === 'dry' || action === 'wet') setAnchor(action);
+    });
     $('customHours').addEventListener('change', function (e) {
       var sel = e.target.closest('select[data-custom]');
       if (!sel) return;
@@ -593,6 +680,7 @@
   function init() {
     state.prefs = loadPrefs();
     state.spots = loadSpots();
+    state.anchors = loadAnchors();
     var savedActive = load(KEYS.active, DEFAULT_SPOT.id);
     state.activeId = state.spots.some(function (s) { return s.id === savedActive; }) ? savedActive : DEFAULT_SPOT.id;
     renderFilters();
@@ -601,6 +689,6 @@
     refresh(false);
   }
 
-  window.DrySkateApp = { state: state, refresh: refresh, openHour: openHour };
+  window.DrySkateApp = { state: state, refresh: refresh, openHour: openHour, setAnchor: setAnchor };
   init();
 })();

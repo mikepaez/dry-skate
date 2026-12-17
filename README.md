@@ -47,10 +47,10 @@ python3 -m http.server 8000   # then open http://localhost:8000
 
 | Area | What it does |
 |---|---|
-| **Header** | Spot selector, **Right now** pill (Dry / Damp / Wet / Raining, plus the next dry time), refresh, and the spots & settings drawer. |
+| **Header** | Spot selector, **Right now** pill (Dry / Damp / Wet / Raining, next dry time, and a one-tap **Dry now? / Wet now?** reality-check override), refresh, and the spots & settings drawer. |
 | **Quick filters** | Availability (*After work + Weekends* = Mon–Fri 17–21 and Sat–Sun 08–20, *All day* = 07–22, or *Custom* hours), session length (1 h / 1.5 h / 2 h / 3 h), surface (*REKO Track* or *Road*), and **+ Add spot**. |
-| **Top dry windows** | Ranked, non-overlapping sessions. Each card shows a score badge (green GO / amber CAUTION), a daylight or after-dark note, temp, RH, dew margin, wind and rain chance, a plain-English **Why** and **+ Calendar (.ics)**. |
-| **7-day timeline** | One row per day with colour-coded hours from 07 to 22. Tap an hour to see its wetness film, rain, rain %, temperature, RH, dew point and margin, wind, sun W/m², drying rate and the reason. |
+| **Dry windows** | Non-overlapping sessions with a **Soonest / Best score** toggle (closest playable windows first by default, or highest-scoring of the next 7 days). Each card shows a score badge (green GO / amber CAUTION), a daylight or after-dark note, temp, RH, dew margin, wind and rain chance, a plain-English **Why** and **+ Calendar (.ics)**. |
+| **7-day timeline** | One row per day with colour-coded hours from 07 to 22. Tap an hour to see its wetness film, rain, rain %, air & ground temperature, RH, dew point and margin, wind, sun W/m², drying rate and the reason. |
 
 Preferences, saved spots and the last forecasts are stored in your browser's `localStorage`.
 Forecasts are cached for 15 minutes. When you're offline, the app shows the last cached forecast
@@ -59,28 +59,40 @@ and the time it was fetched.
 ## How the model works (`js/model.js`)
 
 1. **Data.** Open-Meteo hourly `temperature_2m`, `relative_humidity_2m`, `dew_point_2m`,
-   `precipitation`, `precipitation_probability`, `wind_speed_10m`, `shortwave_radiation`,
-   `cloud_cover` and `weather_code`, plus daily `sunrise`/`sunset`, with `past_days=1&forecast_days=7`.
+   `soil_temperature_0cm` (surface/ground temperature), `precipitation`, `precipitation_probability`,
+   `wind_speed_10m`, `shortwave_radiation`, `cloud_cover` and `weather_code`, plus daily
+   `sunrise`/`sunset`, with `past_days=1&forecast_days=7`.
 2. **Surface wetness simulation.** The simulation starts 24 h in the past, so last night's rain
-   still counts this morning. A water film `wetnessMm` (0 to 1.5 mm) changes each hour:
-   - **Rain** adds its amount to the film, up to 1.5 mm.
-   - **Dew trap.** When the dew margin (temp − dew point) is ≤ 1.2 °C or RH ≥ 93 %, and sun < 50 W/m²,
-     the film grows by +0.08 mm/h up to 0.35 mm.
+   still counts this morning. A water film `wetnessMm` changes each hour:
+   - **Rain & runoff.** Rain adds its amount to the film up to the surface's runoff capacity:
+     **0.55 mm** for a smooth coated track and **0.85 mm** for textured road asphalt.
+   - **Dew trap.** Condensation adds +0.08 mm/h (up to 0.35 mm) when sun < 50 W/m² and any of:
+     (a) air is foggy/saturated (RH ≥ 97 % or dew margin ≤ 0.4 °C), (b) ground temperature drops
+     to or below the dew point, or (c) skies are open enough (cloud < 75 %) with light wind
+     (< 14 km/h) and ground margin ≤ 0.6 °C, air dew margin ≤ 1.2 °C, or RH ≥ 93 %.
+     Overcast or breezy nights with ground above the dew point do not trigger phantom dew.
    - **Evaporation.** In any other dry hour the film shrinks by
-     `VPD × (0.30 + 0.04 × wind) + 0.0007 × sun`. VPD comes from the Magnus formula.
-     The film can lose more than 1 mm/h on a sunny, breezy afternoon but only about 0.05 mm/h
-     in still 88 % RH winter air.
-   - **Surfaces.** *Track* counts as dry at ≤ 0.02 mm and damp up to 0.10 mm.
-     *Road* counts as dry at ≤ 0.06 mm and damp up to 0.25 mm, and dries 15 % slower.
+     `VPD_surface × (0.30 + 0.04 × wind) + 0.0007 × sun`, where `VPD_surface = max(0, e_s(T_ground) − e_a)`
+     (Dalton's law via Magnus), falling back to air VPD if ground temperature is unavailable.
+     Sun-warmed pavement dries faster; cold evening pavement dries slower.
+   - **Surfaces.** *Track* counts as dry at ≤ 0.02 mm and damp up to 0.10 mm (runoff cap 0.55 mm).
+     *Road* counts as dry at ≤ 0.06 mm and damp up to 0.25 mm (runoff cap 0.85 mm), and dries 15 % slower.
+   - **Reality-check anchor.** Tapping **Dry now?** or **Wet now?** in the header anchors the
+     current hour to dry (0 mm) or wet (0.35 mm track / 0.50 mm road) and re-simulates forward
+     from that observation (auto-expiring after 6 h).
 3. **Hour score (0–100).** Each hour is rated `go` (≥ 70), `caution` (45–69) or `skip` (< 45).
    - The score drops for surface water, rain probability, dew risk, high RH, strong wind and cold.
-   - Any rain this hour, or a wet film, is an automatic skip. So is ≤ 2 °C with any moisture (black-ice risk).
+   - Any rain this hour, or a wet film, is an automatic skip. So is air or ground ≤ 2 °C with any
+     moisture (black-ice risk).
    - Below 5 °C the hour carries a cold-wheel note.
    - Every hour comes with a reason, e.g.
      *“Still damp · 1.4 mm rain 2h ago · 88% RH · … (est. dry ~16:00)”*.
-4. **Best windows.** Rolling windows that fit your availability are scored
-   0.65 × mean + 0.35 × worst hour. Any skip hour excludes a window. GO windows rank before
-   CAUTION windows. The app shows at most 2 windows per day and never shows two that overlap.
+4. **Windows (`Soonest` and `Best score`).** Rolling windows that fit your availability are scored
+   0.65 × mean + 0.35 × worst hour. Any skip hour excludes a window.
+   - **Soonest** (default) picks the earliest playable days first (preferring clean GO over an
+     overlapping CAUTION on the same day) and lists windows in chronological order.
+   - **Best score** ranks GO windows before CAUTION windows by highest score across the next 7 days.
+   - Both modes show at most 2 windows per day and never show two that overlap.
 5. **Calendar.** `.ics` export follows RFC 5545: CRLF line endings, `TZID=Europe/Brussels`
    with a `VTIMEZONE` block, UTC times for spots in other time zones, escaped text, lines folded
    at 75 octets, a stable `UID` and a 1-hour reminder.

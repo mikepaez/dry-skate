@@ -20,8 +20,9 @@ const BASE = { temp: 12, rh: 65, precip: 0, prob: 5, wind: 12, rad: 0, cloud: 30
  */
 function makeRaw({ start = '2026-12-14T00:00', days = 8, fn = () => ({}) } = {}) {
   const hourly = {
-    time: [], temperature_2m: [], relative_humidity_2m: [], dew_point_2m: [], precipitation: [],
-    precipitation_probability: [], wind_speed_10m: [], shortwave_radiation: [], cloud_cover: [], weather_code: []
+    time: [], temperature_2m: [], relative_humidity_2m: [], dew_point_2m: [], soil_temperature_0cm: [],
+    precipitation: [], precipitation_probability: [], wind_speed_10m: [], shortwave_radiation: [],
+    cloud_cover: [], weather_code: []
   };
   const daily = { time: [], sunrise: [], sunset: [] };
   for (let i = 0; i < days * 24; i++) {
@@ -33,6 +34,7 @@ function makeRaw({ start = '2026-12-14T00:00', days = 8, fn = () => ({}) } = {})
     hourly.temperature_2m.push(o.temp);
     hourly.relative_humidity_2m.push(o.rh);
     hourly.dew_point_2m.push(Math.round(dew * 10) / 10);
+    hourly.soil_temperature_0cm.push(o.surfaceTemp != null ? o.surfaceTemp : o.temp);
     hourly.precipitation.push(o.precip);
     hourly.precipitation_probability.push(o.prob);
     hourly.wind_speed_10m.push(o.wind);
@@ -92,7 +94,7 @@ test('Dew point from RH round-trips through Magnus', () => {
   assert.ok(Math.abs(M.dewPointFromRh(10, 100) - 10) < 1e-9);
 });
 
-test('Evaporation: sunny breezy afternoon is >10x faster than still humid winter air', () => {
+test('Evaporation: sunny breezy afternoon is >10x faster than still humid winter air; surface temp scales Dalton VPD', () => {
   const summer = M.evaporationRate({ temp: 21, rh: 50, wind: 18, rad: 650 }, 'track');
   const winter = M.evaporationRate({ temp: 6, rh: 88, wind: 3, rad: 10 }, 'track');
   assert.ok(summer > 1.0, `summer ${summer}`);
@@ -100,31 +102,45 @@ test('Evaporation: sunny breezy afternoon is >10x faster than still humid winter
   assert.ok(summer / winter > 10);
   assert.ok(M.evaporationRate({ temp: 12, rh: 70, wind: 20, rad: 0 }) > M.evaporationRate({ temp: 12, rh: 70, wind: 2, rad: 0 }), 'wind helps');
   assert.ok(M.evaporationRate({ temp: 12, rh: 70, wind: 5, rad: 500 }) > M.evaporationRate({ temp: 12, rh: 70, wind: 5, rad: 0 }), 'sun helps');
+  const warmPavement = M.evaporationRate({ temp: 10, surfaceTemp: 12, rh: 80, wind: 8, rad: 0 }, 'track');
+  const airOnly = M.evaporationRate({ temp: 10, rh: 80, wind: 8, rad: 0 }, 'track');
+  const coldPavement = M.evaporationRate({ temp: 10, surfaceTemp: 8, rh: 80, wind: 8, rad: 0 }, 'track');
+  assert.ok(warmPavement > airOnly && airOnly > coldPavement, 'warmer ground dries faster, colder slower');
+  // Ground below dew point gives zero VPD-driven evaporation when dark
+  assert.equal(M.evaporationRate({ temp: 10, surfaceTemp: 5, rh: 85, wind: 10, rad: 0 }, 'track'), 0);
 });
 
 // ---------------------------------------------------------------------------
 // Wetness simulation
 // ---------------------------------------------------------------------------
 
-test('Rain accumulates into the film and is capped at 1.5 mm', () => {
-  const out = M.simulateSurfaceWetness(series(4, (i) => ({ precip: i < 3 ? 0.8 : 0, rh: 90, temp: 8, wind: 2 })));
-  assert.equal(out[0].wetnessMm, 0.8);
-  assert.equal(out[1].wetnessMm, M.MAX_FILM_MM);
-  assert.equal(out[2].wetnessMm, M.MAX_FILM_MM);
-  assert.equal(out[2].surfaceState, 'wet');
-  assert.equal(out[2].hoursSinceRain, 0);
-  assert.equal(out[3].hoursSinceRain, 1);
-  assert.ok(Math.abs(out[3].lastRainMm - 2.4) < 1e-9, 'rain spell total remembered');
+test('Rain accumulates into the film and is capped per surface (0.55 mm track, 0.85 mm road)', () => {
+  const input = series(4, (i) => ({ precip: i < 3 ? 0.4 : 0, rh: 90, temp: 8, wind: 2, cloud: 100 }));
+  const track = M.simulateSurfaceWetness(input, { surface: 'track' });
+  assert.equal(track[0].wetnessMm, 0.4);
+  assert.equal(track[1].wetnessMm, M.SURFACES.track.maxFilmMm);
+  assert.equal(track[2].wetnessMm, M.SURFACES.track.maxFilmMm);
+  assert.equal(track[2].surfaceState, 'wet');
+  assert.equal(track[2].hoursSinceRain, 0);
+  assert.equal(track[3].hoursSinceRain, 1);
+  assert.ok(Math.abs(track[3].lastRainMm - 1.2) < 1e-9, 'rain spell total remembered');
+
+  const road = M.simulateSurfaceWetness(input, { surface: 'road' });
+  assert.equal(road[0].wetnessMm, 0.4);
+  assert.equal(road[1].wetnessMm, 0.8);
+  assert.equal(road[2].wetnessMm, M.SURFACES.road.maxFilmMm);
+  assert.equal(road[2].wetnessMm, M.MAX_FILM_MM);
 });
 
 test('Same rain dries in ~1h in sun + wind but stays wet for many hours at 88% RH in still winter air', () => {
   const rainThen = (after) => (i) => (i === 0 ? { precip: 1.2, rh: 95 } : after);
   const sunny = M.simulateSurfaceWetness(series(6, rainThen({ temp: 20, rh: 50, wind: 18, rad: 600 })));
-  const winter = M.simulateSurfaceWetness(series(12, rainThen({ temp: 6, rh: 88, wind: 3, rad: 10, dew: 2.5 })));
+  const winter = M.simulateSurfaceWetness(series(12, rainThen({ temp: 6, rh: 88, wind: 3, rad: 10, dew: 2.5, cloud: 100 })));
   assert.equal(sunny[1].wetnessMm, 0, 'dry after one sunny breezy hour');
   assert.equal(sunny[1].surfaceState, 'dry');
-  assert.ok(winter[11].wetnessMm > 0.5, `still ${winter[11].wetnessMm} mm after 11 h`);
-  assert.equal(winter[11].surfaceState, 'wet');
+  assert.ok(winter[6].wetnessMm > 0.2, `still ${winter[6].wetnessMm} mm after 6 h`);
+  assert.equal(winter[6].surfaceState, 'wet');
+  assert.ok(winter[8].wetnessMm > 0.1, `still ${winter[8].wetnessMm} mm after 8 h`);
   // monotonic drying without rain
   for (let i = 2; i < winter.length; i++) assert.ok(winter[i].wetnessMm <= winter[i - 1].wetnessMm);
 });
@@ -157,13 +173,57 @@ test('Dew trap: a clear humid evening (dew margin ≤ 1.2°C, no sun) builds a d
   assert.ok(scored.notes.some((n) => /Dew\/condensation risk/.test(n)));
 });
 
-test('Dew trap triggers on RH ≥ 93 % alone, but never in sunshine', () => {
+test('Dew trap respects cloud cover, wind, ground temperature and fog', () => {
+  // Legacy 4-arg calls stay conservative (assume clear & calm)
   assert.equal(M.isDewCondition(10, 7, 93, 0), true, 'RH 93 with 3°C spread');
   assert.equal(M.isDewCondition(10, 8.8, 80, 0), true, 'spread exactly 1.2');
   assert.equal(M.isDewCondition(10, 8.7, 80, 0), false, 'spread 1.3, RH 80');
   assert.equal(M.isDewCondition(10, 9.5, 97, 120), false, 'sun ≥ 50 W/m² prevents dew');
+  // Overcast + moderate wind with ground above dew point does NOT condense
+  assert.equal(M.isDewCondition(8.6, 7.4, 93, 0, { surfaceTemp: 7.8, cloud: 100, wind: 12 }), false, 'overcast prevents radiative dew');
+  assert.equal(M.isDewCondition(8.5, 7.4, 93, 0, { surfaceTemp: 8.0, cloud: 10, wind: 18 }), false, 'wind mixes away radiative dew');
+  // Direct surface condensation (ground ≤ dew point) triggers even under clouds/breeze
+  assert.equal(M.isDewCondition(5.0, 3.5, 90, 0, { surfaceTemp: 3.4, cloud: 90, wind: 16 }), true, 'ground below dew point condenses');
+  // Fog / saturated air (RH ≥ 97%) triggers even under clouds
+  assert.equal(M.isDewCondition(7.5, 7.0, 98, 0, { surfaceTemp: 7.2, cloud: 100, wind: 10 }), true, 'foggy air wets surfaces');
   const sunny = M.simulateSurfaceWetness(series(3, { temp: 10, dew: 9.5, rh: 97, rad: 200 }));
   assert.ok(sunny.every((h) => h.wetnessMm === 0));
+});
+
+test('Reality-check anchor resets the simulated film at the anchored hour and propagates forward', () => {
+  const wetRaw = makeRaw({
+    days: 2,
+    fn: (i, t, h) => (i >= 18 && i <= 25 ? { precip: 0.4, rh: 92, cloud: 100, wind: 8 } : { temp: 9, rh: 82, cloud: 100, wind: 10 })
+  });
+  // Without anchor, 2026-12-15T01:00 (i=25) is raining & wet; 02:00 is still wet
+  const base = M.analyzeForecast(wetRaw, { nowLocal: '2026-12-15T01:20' });
+  assert.equal(base.now.label, 'Raining');
+  assert.equal(base.now.hour.status, 'skip');
+
+  // Anchor "dry" at 01:20 clears film and overrides light forecast rain for that hour
+  const dryAnchored = M.analyzeForecast(wetRaw, {
+    nowLocal: '2026-12-15T01:20',
+    anchor: { time: '2026-12-15T01:20', state: 'dry' }
+  });
+  assert.equal(dryAnchored.now.label, 'Dry');
+  assert.equal(dryAnchored.now.hour.wetnessMm, 0);
+  assert.equal(dryAnchored.now.hour.anchored, 'dry');
+  assert.match(dryAnchored.now.hour.reason, /marked dry now/);
+  assert.equal(dryAnchored.hours[dryAnchored.nowIndex + 1].surfaceState, 'dry', 'stays dry into next hour');
+
+  // Anchor "wet" on a dry forecast seeds wetAnchorMm and dries over subsequent hours
+  const dryRaw = makeRaw({ days: 2, fn: () => ({ temp: 10, rh: 85, wind: 8, rad: 0, cloud: 100 }) });
+  const wetAnchored = M.analyzeForecast(dryRaw, {
+    nowLocal: '2026-12-15T10:15',
+    anchor: { time: '2026-12-15T10:15', state: 'wet' }
+  });
+  assert.equal(wetAnchored.now.label, 'Wet');
+  assert.equal(wetAnchored.now.hour.wetnessMm, M.SURFACES.track.wetAnchorMm);
+  assert.equal(wetAnchored.now.hour.status, 'skip');
+  assert.match(wetAnchored.now.hour.reason, /marked wet now/);
+  const nextH = wetAnchored.hours[wetAnchored.nowIndex + 1];
+  assert.ok(nextH.wetnessMm < wetAnchored.now.hour.wetnessMm, 'begins drying after anchored hour');
+  assert.match(nextH.reason, /marked wet 1h ago/);
 });
 
 // ---------------------------------------------------------------------------
@@ -206,6 +266,12 @@ test('Black ice: ≤ 2°C with any moisture is an automatic skip; cold dry air o
   const chilly = M.scoreHour(hour({ temp: 4, rh: 60, wetnessMm: 0, surfaceState: 'dry', prob: 0 }), 'track');
   assert.equal(chilly.status, 'go');
   assert.ok(chilly.notes.some((n) => /Cold wheels/.test(n)));
+
+  // Cold ground (≤ 2°C) triggers black ice even when 2m air is slightly warmer
+  const coldGround = M.scoreHour(hour({ temp: 3.2, surfaceTemp: 1.4, rh: 91, wetnessMm: 0, surfaceState: 'dry', prob: 0 }), 'track');
+  assert.equal(coldGround.status, 'skip');
+  assert.equal(coldGround.iceRisk, true);
+  assert.ok(coldGround.notes.some((n) => /ground 1\.4°C/.test(n)));
 });
 
 test('Rain this hour and wet film are hard skips; high rain probability caps at caution', () => {
@@ -268,6 +334,36 @@ test('Windows: non-overlapping, ranked, inside after-work/weekend availability',
   // the sunny Saturday late morning is the best slot
   assert.equal(ws[0].date, '2026-12-19');
   assert.equal(ws[0].light.kind, 'daylight');
+});
+
+test('Windows: sortBy "soonest" returns closest playable options first in chronological order', () => {
+  const a = M.analyzeForecast(WEEK, { nowLocal: '2026-12-14T12:10' });
+  const best = M.findBestWindows(a, { durationH: 2, availability: 'afterwork', limit: 6, maxPerDay: 2, sortBy: 'score' });
+  const soonest = M.findBestWindows(a, { durationH: 2, availability: 'afterwork', limit: 6, maxPerDay: 2, sortBy: 'soonest' });
+  assert.equal(best[0].date, '2026-12-19', 'score sort puts sunny Saturday first');
+  assert.equal(soonest[0].date, '2026-12-14', 'soonest sort puts Monday evening first');
+  // strictly chronological & non-overlapping
+  for (let i = 1; i < soonest.length; i++) {
+    assert.ok(soonest[i].startIndex >= soonest[i - 1].endIndexExclusive, 'chronological non-overlapping');
+  }
+
+  // On the same day, a clean GO window beats an overlapping early CAUTION window,
+  // while an earlier CAUTION-only day still ranks before a later GO day.
+  const mixed = M.analyzeForecast(makeRaw({
+    days: 4,
+    fn: (i, t, h) => {
+      const d = t.slice(0, 10);
+      if (d === '2026-12-15') return { prob: 72, rh: 80 }; // Tue: caution only
+      if (d === '2026-12-16' && h === 8) return { prob: 72, rh: 80 }; // Wed 08:00 caution, 09:00+ GO
+      return { rh: 65, prob: 0 };
+    }
+  }), { nowLocal: '2026-12-15T07:00' });
+  const list = M.findBestWindows(mixed, { durationH: 2, availability: 'all', limit: 4, maxPerDay: 1, sortBy: 'soonest' });
+  assert.equal(list[0].date, '2026-12-15', 'earlier caution-only day still comes first');
+  assert.equal(list[0].status, 'caution');
+  assert.equal(list[1].date, '2026-12-16');
+  assert.equal(list[1].status, 'go', 'clean GO beats overlapping 08:00 caution on same day');
+  assert.equal(list[1].startLabel, '09:00');
 });
 
 test('Windows: weekday-only custom availability, 1.5h sessions, per-day cap, daylight flag', () => {

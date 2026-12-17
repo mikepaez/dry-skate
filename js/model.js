@@ -20,12 +20,17 @@
   // Constants
   // ---------------------------------------------------------------------------
 
-  var MAX_FILM_MM = 1.5;       // max water film a flat surface holds before run-off
+  var MAX_FILM_MM = 0.85;      // upper bound water film before run-off (road texture cap)
   var DEW_CAP_MM = 0.35;       // dew/condensation never builds more than this
   var DEW_RATE_MM_H = 0.08;    // condensation added per hour while the dew trap is active
-  var DEW_SPREAD_C = 1.2;      // temp - dew point at/below which condensation forms
-  var DEW_RH = 93;             // ...or relative humidity at/above this
+  var DEW_SPREAD_C = 1.2;      // temp - dew point at/below which condensation forms (clear/calm)
+  var DEW_RH = 93;             // ...or relative humidity at/above this (clear/calm)
+  var DEW_FOG_RH = 97;         // saturated/foggy air wets surfaces regardless of clouds or wind
+  var DEW_FOG_SPREAD_C = 0.4;  // ...or air temp virtually on the dew point
   var DEW_MAX_RADIATION = 50;  // W/m²; any real sunshine prevents the dew trap
+  var DEW_CLEAR_CLOUD = 75;    // % cloud cover below which radiative sky cooling is effective
+  var DEW_CALM_WIND = 14;      // km/h wind below which radiative cooling isn't mixed away
+  var DEW_SURFACE_MARGIN_C = 0.6; // ground temp - dew point margin on clear, calm nights
 
   var SURFACES = {
     track: {
@@ -34,6 +39,8 @@
       noun: 'track',
       dryMaxMm: 0.02,   // smooth coated track: basically has to be bone dry
       dampMaxMm: 0.10,  // above this it is outright wet (skip)
+      maxFilmMm: 0.55,  // crowned smooth surface sheds excess rain above ~0.55 mm
+      wetAnchorMm: 0.35, // film seeded when the user marks "wet right now"
       dryingFactor: 1.0,
       dewPenalty: 22
     },
@@ -43,6 +50,8 @@
       noun: 'road',
       dryMaxMm: 0.06,   // rough asphalt hides a thin film in its texture
       dampMaxMm: 0.25,
+      maxFilmMm: 0.85,  // rough asphalt retains more water in its macro-texture
+      wetAnchorMm: 0.50,
       dryingFactor: 0.85, // ...but holds water in the texture, so dries slower
       dewPenalty: 12
     }
@@ -129,21 +138,54 @@
     return (b * g) / (a - g);
   }
 
-  /** True when a surface will collect dew/condensation this hour. */
-  function isDewCondition(tempC, dewPointC, rhPct, radiationWm2) {
+  /**
+   * True when a surface will collect dew/condensation this hour.
+   * `opts` is optional: { surfaceTemp, cloud, wind }.
+   * - Sunshine (rad >= 50 W/m²) always prevents dew.
+   * - Fog / near-saturated air (RH >= 97% or spread <= 0.4°C) wets any surface.
+   * - If ground temperature (`surfaceTemp`, e.g. Open-Meteo soil_temperature_0cm)
+   *   is at or below the dew point, condensation happens even under cloud.
+   * - Otherwise radiative cooling dew needs open enough skies (cloud < 75%)
+   *   and light wind (< 14 km/h). Omitted cloud/wind default to conservative (clear/calm).
+   */
+  function isDewCondition(tempC, dewPointC, rhPct, radiationWm2, opts) {
+    if (radiationWm2 >= DEW_MAX_RADIATION) return false;
+    var o = opts || {};
     var spread = tempC - dewPointC;
-    return (spread <= DEW_SPREAD_C || rhPct >= DEW_RH) && radiationWm2 < DEW_MAX_RADIATION;
+    if (rhPct >= DEW_FOG_RH || spread <= DEW_FOG_SPREAD_C) return true;
+    var surfTemp = num(o.surfaceTemp, null);
+    if (surfTemp !== null && surfTemp <= dewPointC) return true;
+    var cloud = num(o.cloud, null);
+    var wind = num(o.wind, null);
+    var skyClear = cloud === null || cloud < DEW_CLEAR_CLOUD;
+    var lightWind = wind === null || wind < DEW_CALM_WIND;
+    if (!skyClear || !lightWind) return false;
+    if (surfTemp !== null) {
+      if (surfTemp - dewPointC > 1.5) return false;
+      if (surfTemp - dewPointC <= DEW_SURFACE_MARGIN_C) return true;
+    }
+    return spread <= DEW_SPREAD_C || rhPct >= DEW_RH;
   }
 
   /**
    * Potential evaporation from a wet surface, mm per hour.
-   * Bulk-transfer style: VPD drives it, wind ventilates it, sunshine heats the
-   * surface. Calibrated so a sunny breezy 20 °C afternoon clears >1 mm/h while a
-   * still 6 °C / 88 % RH winter day manages ~0.05 mm/h.
+   * Bulk-transfer style: surface-to-air vapour pressure gradient drives it,
+   * wind ventilates it, sunshine heats the surface. When `surfaceTemp`
+   * (e.g. Open-Meteo soil_temperature_0cm) is given, uses e_s(surfaceTemp) - e_a
+   * (Dalton's law) so sun-warmed pavement dries faster and cold pavement slower.
    */
   function evaporationRate(conditions, surfaceId) {
     var s = getSurface(surfaceId);
-    var vpd = vaporPressureDeficit(num(conditions.temp, 10), num(conditions.rh, 80));
+    var airTemp = num(conditions.temp, 10);
+    var rh = clamp(num(conditions.rh, 80), 0, 100);
+    var surfTemp = num(conditions.surfaceTemp, null);
+    var vpd;
+    if (surfTemp !== null) {
+      var ea = saturationVaporPressure(airTemp) * (rh / 100);
+      vpd = Math.max(0, saturationVaporPressure(surfTemp) - ea);
+    } else {
+      vpd = vaporPressureDeficit(airTemp, rh);
+    }
     var wind = Math.max(0, num(conditions.wind, 0));
     var rad = Math.max(0, num(conditions.rad, 0));
     var rate = vpd * (0.30 + 0.04 * wind) + 0.0007 * rad;
@@ -174,6 +216,7 @@
       var temp = num(H.temperature_2m && H.temperature_2m[i], 10);
       var rh = clamp(num(H.relative_humidity_2m && H.relative_humidity_2m[i], 80), 0, 100);
       var dew = num(H.dew_point_2m && H.dew_point_2m[i], dewPointFromRh(temp, rh));
+      var surfTemp = num(H.soil_temperature_0cm && H.soil_temperature_0cm[i], null);
       var precip = Math.max(0, num(H.precipitation && H.precipitation[i], 0));
       var prob = num(H.precipitation_probability && H.precipitation_probability[i], precip > 0 ? 100 : 0);
       var date = dateOf(time);
@@ -184,9 +227,11 @@
         hour: +time.slice(11, 13),
         weekday: weekdayOf(date),
         temp: temp,
+        surfaceTemp: surfTemp,
         rh: rh,
         dewPoint: dew,
         dewSpread: round1(temp - dew),
+        surfaceDewSpread: surfTemp !== null ? round1(surfTemp - dew) : null,
         precip: precip,
         precipProb: clamp(prob, 0, 100),
         wind: Math.max(0, num(H.wind_speed_10m && H.wind_speed_10m[i], 0)),
@@ -221,48 +266,88 @@
    * Hour-by-hour water film model. Feed it the *whole* series including the
    * past day so last night's rain still counts this morning.
    *
+   * options: {
+   *   surface: 'track'|'road',
+   *   initialWetnessMm: number,
+   *   anchor: { time: 'YYYY-MM-DDTHH:MM', state: 'dry'|'wet' } // optional ground-truth reset
+   * }
+   *
    * Returns new hour objects (input is not mutated) with:
-   *   wetSource ('rain'|'dew'|null),
+   *   wetSource ('rain'|'dew'|'observed'|null), anchored ('dry'|'wet'|null),
    *   wetnessMm, surfaceState, dewRisk, evapMmH, hoursSinceRain, rainSeen,
-   *   lastRainMm (size of the most recent rain spell)
+   *   lastRainMm (size of the most recent rain spell), hoursSinceObserved
    */
   function simulateSurfaceWetness(hours, options) {
     var opts = options || {};
-    var surfaceId = opts.surface || 'track';
-    var w = clamp(num(opts.initialWetnessMm, 0), 0, MAX_FILM_MM);
+    var s = getSurface(opts.surface);
+    var surfaceId = s.id;
+    var maxFilm = s.maxFilmMm;
+    var w = clamp(num(opts.initialWetnessMm, 0), 0, maxFilm);
     var hoursSinceRain = 0;
     var rainSeen = false;
     var spellMm = 0;      // running total of the current/last rain spell
     var lastRainMm = 0;
     var prevRaining = false;
-    var source = null;    // what the current film is made of: 'rain' | 'dew' | null
+    var source = null;    // what the current film is made of: 'rain' | 'dew' | 'observed' | null
+    var hoursSinceObserved = 0;
+    var anchor = opts.anchor && opts.anchor.time && (opts.anchor.state === 'dry' || opts.anchor.state === 'wet')
+      ? opts.anchor : null;
+    var anchorKey = anchor ? anchor.time.slice(0, 13) : null;
 
     return hours.map(function (h) {
       var out = Object.assign({}, h);
-      var dew = isDewCondition(h.temp, h.dewPoint, h.rh, h.rad);
+      var isAnchoredHour = anchorKey !== null && h.time.slice(0, 13) === anchorKey;
+      var dew = isDewCondition(h.temp, h.dewPoint, h.rh, h.rad, {
+        surfaceTemp: h.surfaceTemp,
+        cloud: h.cloud,
+        wind: h.wind
+      });
       var evap = 0;
 
-      if (h.precip > 0) {
-        w = Math.min(MAX_FILM_MM, w + h.precip);
-        spellMm = prevRaining ? spellMm + h.precip : h.precip;
-        lastRainMm = spellMm;
-        hoursSinceRain = 0;
-        rainSeen = true;
-        prevRaining = true;
-        source = 'rain';
-      } else {
+      if (isAnchoredHour && anchor.state === 'dry') {
+        // User confirmed the surface is dry right now: clear film and skip forecast rain/dew this hour.
+        w = 0;
+        source = null;
+        dew = false;
         prevRaining = false;
         hoursSinceRain += 1;
-        if (dew) {
-          // Condensation: nothing evaporates, a thin film builds up to the dew cap.
-          if (w < DEW_CAP_MM) {
-            // A film that was (nearly) dry is now dew; a rain film topped up stays "rain".
-            if (source !== 'rain' || w <= getSurface(surfaceId).dryMaxMm) source = 'dew';
-            w = Math.min(DEW_CAP_MM, w + DEW_RATE_MM_H);
-          }
+        out.anchored = 'dry';
+      } else {
+        if (h.precip > 0) {
+          w = Math.min(maxFilm, w + h.precip);
+          spellMm = prevRaining ? spellMm + h.precip : h.precip;
+          lastRainMm = spellMm;
+          hoursSinceRain = 0;
+          rainSeen = true;
+          prevRaining = true;
+          source = 'rain';
         } else {
-          evap = evaporationRate(h, surfaceId);
-          w = Math.max(0, w - evap);
+          prevRaining = false;
+          hoursSinceRain += 1;
+          if (source === 'observed') hoursSinceObserved += 1;
+          if (dew) {
+            // Condensation: nothing evaporates, a thin film builds up to the dew cap.
+            if (w < DEW_CAP_MM) {
+              // A film that was (nearly) dry is now dew; a rain/observed film topped up stays as-is.
+              if ((source !== 'rain' && source !== 'observed') || w <= s.dryMaxMm) source = 'dew';
+              w = Math.min(DEW_CAP_MM, w + DEW_RATE_MM_H);
+            }
+          } else {
+            evap = evaporationRate(h, surfaceId);
+            w = Math.max(0, w - evap);
+          }
+        }
+        if (isAnchoredHour && anchor.state === 'wet') {
+          if (w < s.wetAnchorMm) {
+            w = s.wetAnchorMm;
+            if (h.precip === 0) {
+              source = 'observed';
+              hoursSinceObserved = 0;
+            }
+          }
+          out.anchored = 'wet';
+        } else {
+          out.anchored = null;
         }
       }
       if (w === 0) source = null;
@@ -276,6 +361,7 @@
       out.rainSeen = rainSeen;
       out.lastRainMm = round1(lastRainMm);
       out.wetSource = source;
+      out.hoursSinceObserved = source === 'observed' ? hoursSinceObserved : 0;
       return out;
     });
   }
@@ -284,7 +370,7 @@
   function annotateNextDry(hours) {
     var next = null;
     for (var i = hours.length - 1; i >= 0; i--) {
-      if (hours[i].surfaceState === 'dry' && hours[i].precip === 0) next = i;
+      if (hours[i].surfaceState === 'dry' && (hours[i].precip === 0 || hours[i].anchored === 'dry')) next = i;
       hours[i].nextDryIndex = next;
     }
     return hours;
@@ -317,8 +403,12 @@
     var wet = num(h.wetnessMm, 0);
     var state = h.surfaceState || surfaceStateFor(wet, surfaceId);
     var spread = num(h.dewSpread, h.temp - h.dewPoint);
-    var raining = h.precip > 0;
-    var dewTrap = h.dewRisk != null ? h.dewRisk : isDewCondition(h.temp, h.dewPoint, h.rh, h.rad);
+    var raining = h.precip > 0 && h.anchored !== 'dry';
+    var dewTrap = h.dewRisk != null ? h.dewRisk : isDewCondition(h.temp, h.dewPoint, h.rh, h.rad, {
+      surfaceTemp: h.surfaceTemp,
+      cloud: h.cloud,
+      wind: h.wind
+    });
 
     // Surface water film
     if (raining) {
@@ -352,10 +442,15 @@
 
     // Temperature
     var anyMoisture = wet > 0 || raining || spread <= 2 || h.rh >= 90 || h.precipProb >= 50;
-    var iceRisk = h.temp <= 2 && anyMoisture;
+    var effTemp = h.surfaceTemp != null ? Math.min(h.temp, h.surfaceTemp) : h.temp;
+    var iceRisk = effTemp <= 2 && anyMoisture;
     if (iceRisk) {
       hardSkip = true;
-      notes.push('Black-ice risk: ' + round1(h.temp) + '°C with moisture');
+      if (h.surfaceTemp != null && h.surfaceTemp < h.temp) {
+        notes.push('Black-ice risk: ground ' + round1(h.surfaceTemp) + '°C (air ' + round1(h.temp) + '°C) with moisture');
+      } else {
+        notes.push('Black-ice risk: ' + round1(h.temp) + '°C with moisture');
+      }
     } else if (h.temp < 5) {
       score -= 8;
       notes.push('Cold wheels <5°C: less grip and roll');
@@ -387,15 +482,23 @@
     var head;
     var since = h.rainSeen ? h.hoursSinceRain + 'h' : h.hoursSinceRain + 'h+';
     var ago = h.hoursSinceRain === 0 ? 'now' : h.hoursSinceRain + 'h ago';
-    if (h.precip > 0) {
+    var raining = h.precip > 0 && h.anchored !== 'dry';
+    if (h.anchored === 'dry') {
+      head = 'Dry ' + s.noun + ' · marked dry now';
+    } else if (raining) {
       head = 'Raining · ' + fmtMm(h.precip) + ' mm/h';
     } else if (state === 'wet' || state === 'damp') {
       var word = state === 'wet' ? 'Wet ' + s.noun : 'Still damp';
-      var fromRain = h.wetSource ? h.wetSource === 'rain' : (h.rainSeen && !dewTrap);
-      if (fromRain && h.rainSeen) {
-        head = word + ' · ' + fmtMm(h.lastRainMm) + ' mm rain ' + ago;
+      if (h.wetSource === 'observed') {
+        var obsAgo = !h.hoursSinceObserved ? 'now' : h.hoursSinceObserved + 'h ago';
+        head = word + ' · marked wet ' + obsAgo;
       } else {
-        head = (state === 'wet' ? 'Wet ' : 'Damp ') + s.noun + ' · dew/condensation film';
+        var fromRain = h.wetSource ? h.wetSource === 'rain' : (h.rainSeen && !dewTrap);
+        if (fromRain && h.rainSeen) {
+          head = word + ' · ' + fmtMm(h.lastRainMm) + ' mm rain ' + ago;
+        } else {
+          head = (state === 'wet' ? 'Wet ' : 'Damp ') + s.noun + ' · dew/condensation film';
+        }
       }
     } else if (dewTrap) {
       head = 'Dew forming · ' + s.noun + ' about to get damp';
@@ -404,9 +507,9 @@
     }
     var parts = [head, Math.round(h.rh) + '% RH', 'dew margin ' + num(h.dewSpread, 0).toFixed(1) + '°C',
       Math.round(h.wind) + ' km/h wind'];
-    if (h.precipProb >= 20 && h.precip === 0) parts.push(Math.round(h.precipProb) + '% rain chance');
+    if (h.precipProb >= 20 && !raining) parts.push(Math.round(h.precipProb) + '% rain chance');
     var text = parts.join(' · ');
-    if ((state !== 'dry' || h.precip > 0)) {
+    if ((state !== 'dry' || raining)) {
       text += estDryTime ? ' (est. dry ' + relativeTimeLabel(h.time, estDryTime) + ')' : ' (no dry spell in forecast)';
     }
     return text;
@@ -457,13 +560,20 @@
 
   /**
    * Full pipeline: normalise → simulate → score.
-   * options: { surface: 'track'|'road', nowLocal: 'YYYY-MM-DDTHH:MM' }
+   * options: {
+   *   surface: 'track'|'road',
+   *   nowLocal: 'YYYY-MM-DDTHH:MM',
+   *   anchor: { time: 'YYYY-MM-DDTHH:MM', state: 'dry'|'wet' }
+   * }
    */
   function analyzeForecast(raw, options) {
     var opts = options || {};
     var surfaceId = getSurface(opts.surface).id;
     var norm = normalizeForecast(raw);
-    var hours = annotateNextDry(simulateSurfaceWetness(norm.hours, { surface: surfaceId }));
+    var hours = annotateNextDry(simulateSurfaceWetness(norm.hours, {
+      surface: surfaceId,
+      anchor: opts.anchor || null
+    }));
     hours.forEach(function (h) {
       var est = h.nextDryIndex != null ? hours[h.nextDryIndex].time : null;
       var r = scoreHour(h, surfaceId, { estDryTime: est });
@@ -477,13 +587,15 @@
     var now = null;
     if (nowIndex >= 0) {
       var cur = hours[nowIndex];
+      var curRaining = cur.precip > 0 && cur.anchored !== 'dry';
       now = {
         index: nowIndex,
         hour: cur,
-        label: cur.precip > 0 ? 'Raining' : cur.surfaceState === 'dry' ? 'Dry' : cur.surfaceState === 'damp' ? 'Damp' : 'Wet',
+        label: curRaining ? 'Raining' : cur.surfaceState === 'dry' ? 'Dry' : cur.surfaceState === 'damp' ? 'Damp' : 'Wet',
         nextDry: cur.status === 'go' ? null : nextDryHour(hours, nowIndex)
       };
     }
+    var appliedAnchor = hours.some(function (h) { return h.anchored != null; }) ? opts.anchor : null;
     return {
       surface: surfaceId,
       timezone: norm.timezone,
@@ -493,6 +605,7 @@
       dates: Object.keys(hours.reduce(function (acc, h) { acc[h.date] = 1; return acc; }, {})),
       nowIndex: nowIndex,
       nowLocal: opts.nowLocal || null,
+      anchor: appliedAnchor,
       now: now
     };
   }
@@ -527,6 +640,7 @@
    *   limit: max windows returned (default 5)
    *   maxPerDay: max windows on one date (default 2)
    *   includeCaution: allow caution windows (default true)
+   *   sortBy: 'score' | 'soonest'           (default 'score')
    * }
    * Accepts an analysis (from analyzeForecast) or a plain scored hours array.
    */
@@ -542,6 +656,7 @@
     var limit = num(opts.limit, 5);
     var maxPerDay = num(opts.maxPerDay, 2);
     var includeCaution = opts.includeCaution !== false;
+    var sortBy = opts.sortBy === 'soonest' ? 'soonest' : 'score';
 
     var candidates = [];
     for (var i = 0; i < hours.length; i++) {
@@ -583,11 +698,21 @@
       });
     }
 
-    candidates.sort(function (a, b) {
-      if (a.status !== b.status) return a.status === 'go' ? -1 : 1;
-      if (b.score !== a.score) return b.score - a.score;
-      return a.startIndex - b.startIndex;
-    });
+    if (sortBy === 'soonest') {
+      // Closest days first; within a day prefer clean GO over marginal CAUTION so
+      // an early damp hour doesn't block a dry GO window right after it.
+      candidates.sort(function (a, b) {
+        if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+        if (a.status !== b.status) return a.status === 'go' ? -1 : 1;
+        return a.startIndex - b.startIndex;
+      });
+    } else {
+      candidates.sort(function (a, b) {
+        if (a.status !== b.status) return a.status === 'go' ? -1 : 1;
+        if (b.score !== a.score) return b.score - a.score;
+        return a.startIndex - b.startIndex;
+      });
+    }
 
     var chosen = [];
     var perDay = {};
@@ -600,6 +725,10 @@
       if (overlaps) continue;
       perDay[cand.date] = (perDay[cand.date] || 0) + 1;
       chosen.push(cand);
+    }
+
+    if (sortBy === 'soonest') {
+      chosen.sort(function (a, b) { return a.startIndex - b.startIndex; });
     }
 
     return chosen.map(function (w, rank) {

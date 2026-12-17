@@ -147,11 +147,24 @@ async function runBrowserCheck({ screenshotDir } = {}) {
       if (st.windows[0]) {
         ics = DrySkateModel.buildIcsEvent({ window: st.windows[0], spot: st.spots[0], dtstamp: new Date() });
       }
+      // exercise sort toggle + reality-check anchor
+      document.querySelector('[data-sort="score"]').click();
+      const scoreTitle = document.getElementById('windowsTitle').textContent;
+      document.querySelector('[data-sort="soonest"]').click();
+      const soonestTitle = document.getElementById('windowsTitle').textContent;
+      const anchorBtn = document.getElementById('anchorBtn');
+      const anchorBefore = anchorBtn.hidden ? null : anchorBtn.textContent;
+      if (!anchorBtn.hidden) anchorBtn.click();
+      const anchorActive = anchorBtn.hidden ? null : anchorBtn.textContent;
+      if (!anchorBtn.hidden) anchorBtn.click(); // clear back to model
       // restore defaults so the screenshots show the standard view
       document.querySelector('[data-avail="afterwork"]').click();
       document.querySelector('[data-surface="track"]').click();
       document.querySelector('[data-duration="2"]').click();
-      return { sheetOpen, detail, allDayCards, meta, icsOk: ics ? ics.startsWith('BEGIN:VCALENDAR\\r\\n') && ics.endsWith('END:VCALENDAR\\r\\n') : null };
+      return {
+        sheetOpen, detail, allDayCards, meta, scoreTitle, soonestTitle, anchorBefore, anchorActive,
+        icsOk: ics ? ics.startsWith('BEGIN:VCALENDAR\\r\\n') && ics.endsWith('END:VCALENDAR\\r\\n') : null
+      };
     })()`);
 
     const shots = [];

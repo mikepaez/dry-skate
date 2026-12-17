@@ -44,6 +44,7 @@
     <div class="now-row" aria-live="polite">
       <span id="nowPill" class="pill pill-muted">Loading…</span>
       <span id="nowText" class="now-text"></span>
+      <button id="anchorBtn" class="anchor-btn" type="button" hidden></button>
     </div>
   </header>
 
@@ -85,8 +86,14 @@
   <main>
     <section class="section" aria-labelledby="windowsTitle">
       <div class="section-head">
-        <h2 id="windowsTitle">Top dry windows · next 7 days</h2>
-        <span id="windowsMeta" class="muted small"></span>
+        <div class="section-title-group">
+          <h2 id="windowsTitle">Upcoming dry windows</h2>
+          <span id="windowsMeta" class="muted small"></span>
+        </div>
+        <div class="seg seg-compact" id="sortSeg" role="group" aria-label="Sort windows">
+          <button type="button" data-sort="soonest">Soonest</button>
+          <button type="button" data-sort="score">Best score</button>
+        </div>
       </div>
       <div id="windows" class="windows"><p class="muted">Loading forecast…</p></div>
     </section>
@@ -131,10 +138,11 @@
     <button type="button" class="btn" id="settingsAddSpot">+ Add spot</button>
     <h4>About the model</h4>
     <p class="small muted">The planner simulates a water film on the surface hour by hour, starting 24 h in the past:
-      rain adds water (max 1.5 mm), clear humid nights add dew (dew margin ≤ 1.2 °C or RH ≥ 93 %, no sun),
-      and evaporation removes it based on vapour-pressure deficit, wind and sunshine. A smooth coated track
-      must be practically bone-dry; road mode tolerates a thin film. ≤ 2 °C with any moisture is always “skip”
-      (black ice).</p>
+      rain adds water up to the surface runoff cap (0.55 mm smooth track, 0.85 mm road), dew forms on clear, calm
+      humid nights (or whenever ground temperature drops to the dew point / fog RH ≥ 97 %), and evaporation removes it
+      using surface-to-air vapour pressure deficit, wind and sunshine. A smooth coated track must be practically
+      bone-dry; road mode tolerates a thin film. Air or ground ≤ 2 °C with any moisture is always “skip” (black ice).
+      Tap “Dry now?” / “Wet now?” in the header to anchor the current hour to what you actually see.</p>
     <button type="button" class="btn btn-ghost small" id="clearCacheBtn">Clear cached forecasts</button>
   </dialog>
 

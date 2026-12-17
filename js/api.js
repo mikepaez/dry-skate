@@ -21,8 +21,8 @@
   var TIMEOUT_MS = 12000;
 
   var HOURLY = [
-    'temperature_2m', 'relative_humidity_2m', 'dew_point_2m', 'precipitation',
-    'precipitation_probability', 'wind_speed_10m', 'shortwave_radiation',
+    'temperature_2m', 'relative_humidity_2m', 'dew_point_2m', 'soil_temperature_0cm',
+    'precipitation', 'precipitation_probability', 'wind_speed_10m', 'shortwave_radiation',
     'cloud_cover', 'weather_code'
   ];
   var DAILY = ['sunrise', 'sunset'];
